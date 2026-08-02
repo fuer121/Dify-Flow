@@ -7,6 +7,8 @@ import {
   deleteAnalysisRun,
   createBookIndexGroup,
   createPromptGroup,
+  auditChapterMappings,
+  backfillChapterMappings,
   deleteBookIndexGroup,
   deletePromptGroup,
   disableBookIndexGroup,
@@ -259,6 +261,22 @@ app.get("/api/books/:bookId/chapters", (request, response) => {
     bookId: request.params.bookId,
     chapters: listChapterMetadata(request.params.bookId)
   });
+});
+
+app.get("/api/books/:bookId/chapter-mapping/audit", async (request, response, next) => {
+  try {
+    response.json({ ok: true, audit: await auditChapterMappings(request.params.bookId) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/books/:bookId/chapter-mapping/backfill", async (request, response, next) => {
+  try {
+    response.json({ ok: true, result: await backfillChapterMappings(request.params.bookId) });
+  } catch (error) {
+    next(error);
+  }
 });
 
 app.get("/api/books/:bookId/l1-indexes/coverage", (request, response, next) => {

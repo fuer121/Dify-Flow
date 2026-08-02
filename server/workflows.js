@@ -114,6 +114,39 @@ const MAGICAL_CREATURE_SCOPE_BASES = new Set([
   "explicit_fortune_manifestation",
   "explicit_plant_spirit"
 ]);
+const HISTORICAL_RESCAN_GENERIC_SUBJECT_NAMES = new Set([
+  "妇人",
+  "美妇人",
+  "年轻妇人",
+  "老妇人",
+  "那婆娘",
+  "婆娘",
+  "许夫人",
+  "清风城许氏",
+  "女人",
+  "女子",
+  "少女",
+  "少年",
+  "男子",
+  "男人",
+  "老人",
+  "年轻人",
+  "白衣女子",
+  "黑衣少女",
+  "帷帽少女",
+  "上五境精魅",
+  "精魅",
+  "草木精魅",
+  "大妖",
+  "异兽",
+  "鬼魅",
+  "鬼物",
+  "妖族",
+  "水神",
+  "山神",
+  "河神",
+  "花神"
+]);
 
 export function l1IndexExecutionSignature(openaiModel = config.openai.model) {
   if (config.indexing.l1Provider === "dify") return `dify:l1:${config.dify.l1WorkflowVersion}`;
@@ -690,7 +723,7 @@ async function runL2IndexTask(task, { bookId, indexGroupKey, startChapter, endCh
             indexGroupKey: indexGroup.group_key,
             subjectKey: candidate.subject_key || candidate.entity,
             canonicalName: candidate.entity,
-            aliases: candidate.aliases,
+            aliases: sanitizeL2SubjectAliases(candidate.aliases),
             creatureType: candidate.creature_type,
             originalForm: candidate.original_form,
             qualificationChapter: chapter.chapter_index,
@@ -705,7 +738,7 @@ async function runL2IndexTask(task, { bookId, indexGroupKey, startChapter, endCh
             indexGroupKey: indexGroup.group_key,
             subjectKey: subject.subject_key || subject.entity,
             canonicalName: subject.entity,
-            aliases: subject.aliases,
+            aliases: sanitizeL2SubjectAliases(subject.aliases),
             creatureType: subject.creature_type,
             originalForm: subject.original_form,
             qualificationChapter: chapter.chapter_index,
@@ -718,7 +751,7 @@ async function runL2IndexTask(task, { bookId, indexGroupKey, startChapter, endCh
             bookId,
             indexGroupKey: indexGroup.group_key,
             canonicalName: subject.entity,
-            aliases: subject.aliases,
+            aliases: sanitizeL2SubjectAliases(subject.aliases),
             promptHash: indexPromptHash
           });
           const subjectKey = subject.subject_key || subject.entity;
@@ -982,8 +1015,14 @@ function isOrdinaryHumanLikeFact(fact) {
 export function isHistoricalRescanSubjectName(value) {
   const name = String(value || "").trim();
   if (!name || name.length < 2) return false;
+  if (HISTORICAL_RESCAN_GENERIC_SUBJECT_NAMES.has(name)) return false;
   return !/^(飞剑|剑|长剑|短剑|铁剑|那把剑|那柄剑|少女|女子|少年|男子|男人|女人|老人|年轻人|白衣女子|黑衣少女|帷帽少女)$/.test(name)
     && !/^(飞剑|长剑|那把剑|那柄剑)[（(]/.test(name);
+}
+
+function sanitizeL2SubjectAliases(aliases) {
+  return (Array.isArray(aliases) ? aliases : [])
+    .filter((alias) => isHistoricalRescanSubjectName(alias));
 }
 
 export function isHistoricalRescanFactUsable(fact) {
@@ -998,7 +1037,8 @@ function matchesKnownL2Subject(fact, subjects) {
     .map((value) => String(value || "").trim())
     .filter(Boolean);
   return subjects.some((subject) => {
-    const names = [subject.canonical_name, subject.subject_key, ...(subject.aliases || [])].filter(Boolean);
+    const names = [subject.canonical_name, subject.subject_key, ...(subject.aliases || [])]
+      .filter((name) => isHistoricalRescanSubjectName(name));
     return values.some((value) => names.some((name) => value === name || value.includes(name) || name.includes(value)));
   });
 }
@@ -1007,7 +1047,8 @@ function findKnownL2Subjects({ bookId, indexGroupKey, chapterIndex, content, tit
   const subjects = listL2Subjects({ bookId, indexGroupKey, chapterIndex, promptHash });
   const source = `${title || ""}\n${content || ""}`;
   return subjects.filter((subject) => {
-    const names = [subject.canonical_name, subject.subject_key, ...(subject.aliases || [])].filter(Boolean);
+    const names = [subject.canonical_name, subject.subject_key, ...(subject.aliases || [])]
+      .filter((name) => isHistoricalRescanSubjectName(name));
     return names.some((name) => source.includes(name));
   });
 }
@@ -1865,7 +1906,7 @@ async function runL2QuerySummaryCallWithFallback({
       schema,
       sourceChapterCount,
       traceSummary,
-      errorLabel: "Dify L2 提问汇总"
+      errorLabel: `${analysisProvider === "openai" ? "OpenAI" : "Dify"} L2 提问汇总`
   });
   } catch (error) {
     const fallbackReason = l2QuerySummaryFallbackReason(error);
@@ -1913,7 +1954,9 @@ async function runL2QuerySummaryCallWithFallback({
 function l2QuerySummaryFallbackReason(error) {
   const message = String(error?.message || "");
   if (/Dify (分析工作流|L2 提问汇总)返回了空文本/.test(message)) return "dify_empty_text";
-  if (/暂无可用上游|no available upstream|model.*unavailable|模型.*不可用|模型.*暂无|upstream/i.test(message)) return "summary_model_unavailable";
+  if (error?.status === 429 || /HTTP 429\b/.test(message)) return "summary_upstream_rate_limited";
+  if (/暂无可用上游|no available upstream|model.*unavailable|模型.*不可用|模型.*暂无/i.test(message)) return "summary_model_unavailable";
+  if (Number(error?.status) >= 500 || /HTTP 5\d{2}\b/.test(message)) return "summary_upstream_5xx";
   if (/timeout|timed out|aborted|fetch failed|network|网络连接失败|unexpected end of json input/i.test(message)) return "summary_transport_unavailable";
   return "";
 }
@@ -1948,7 +1991,7 @@ function buildL2QueryBatchFallbackMarkdown({ query, chunk, targetContext }) {
     evidenceChars: 80
   }));
   for (const fact of facts) {
-    const chapterLabel = fact.chapter_index ? `第${fact.chapter_index}章` : "章节不明";
+    const chapterLabel = fact.chapter_display || fact.chapter_title || (fact.chapter_index ? `来源第${fact.chapter_index}条` : "章节不明");
     const typeLabel = fact.fact_type ? ` / ${fact.fact_type}` : "";
     const entityLabel = fact.entity ? ` / ${fact.entity}` : "";
     lines.push(`- **${chapterLabel}${typeLabel}${entityLabel}**：${fact.fact || "信息不足"}`);
@@ -5297,6 +5340,9 @@ function factToEvidencePacket(fact) {
   return {
     source_type: fact.review_source === "source_review" ? "source_review" : "l2_fact",
     chapter_index: Number(fact.chapter_index || 0) || null,
+    chapter_number: Number.isInteger(fact.chapter_number) ? fact.chapter_number : null,
+    chapter_title: clipText(fact.chapter_title || "", 80),
+    chapter_display: clipText(fact.chapter_display || "", 80),
     category: String(fact.category || ""),
     subject: String(fact.entity || ""),
     related_subjects: compactStringArray(fact.related_entities, 5, 40),
@@ -5719,6 +5765,9 @@ function fitSingleL2QueryFactWithinBudget({ fact, query, targetContext = null, s
 function compactL2QueryFactForBudget(fact, { factChars, evidenceItems, evidenceChars }) {
   return {
     chapter_index: fact?.chapter_index,
+    chapter_number: fact?.chapter_number,
+    chapter_title: fact?.chapter_title,
+    chapter_display: fact?.chapter_display,
     category: fact?.category,
     entity: fact?.entity,
     aliases: compactStringArray(fact?.aliases, 4, 24),

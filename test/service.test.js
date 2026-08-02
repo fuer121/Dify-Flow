@@ -37,6 +37,7 @@ const promptGuides = await import("../server/promptGuides.js");
 const schemaTools = await import("../src/schemaTools.js");
 const tasks = await import("../server/tasks.js");
 const workflows = await import("../server/workflows.js");
+const chapterMapping = await import("../server/chapterMapping.js");
 
 test.after(async () => {
   await fs.rm(tempDir, { recursive: true, force: true });
@@ -128,6 +129,74 @@ test("l2 schema accepts optional chapter metadata", () => {
   assert.equal(schema.properties.chapter_index.type, "integer");
   assert.equal(schema.properties.chapter_title.type, "string");
   assert.equal(schema.required.includes("facts"), true);
+});
+
+test("parses Chinese and Arabic chapter headings and classifies notes and splits", () => {
+  assert.deepEqual(chapterMapping.parseChapterMapping(JSON.stringify({ content: "第二百三十章 上 降服\n\n正文" })), {
+    chapter_number: 230,
+    chapter_title: "第二百三十章 上 降服",
+    chapter_part: "上",
+    chapter_kind: "split"
+  });
+  assert.equal(chapterMapping.parseChapterMapping(JSON.stringify({ content: "第1章 少年游\n正文" })).chapter_number, 1);
+  assert.equal(chapterMapping.parseChapterMapping(JSON.stringify({ content: "上架感言\n谢谢大家" })).chapter_kind, "note");
+});
+
+test("audits duplicate chapter numbers and sequence restarts without changing source indexes", () => {
+  const mappings = chapterMapping.buildChapterMappings([
+    { book_id: "mapping-test", chapter_index: 1, content: JSON.stringify({ content: "第一章 开始" }) },
+    { book_id: "mapping-test", chapter_index: 2, content: JSON.stringify({ content: "第二章 继续" }) },
+    { book_id: "mapping-test", chapter_index: 3, content: JSON.stringify({ content: "第二章 下 继续" }) },
+    { book_id: "mapping-test", chapter_index: 4, content: JSON.stringify({ content: "上架感言" }) },
+    { book_id: "mapping-test", chapter_index: 5, content: JSON.stringify({ content: "第一百章 终局" }) },
+    { book_id: "mapping-test", chapter_index: 6, content: JSON.stringify({ content: "第1章 后段" }) }
+  ]);
+  const audit = chapterMapping.buildChapterAudit(mappings);
+  assert.deepEqual(mappings.map((entry) => entry.chapter_index), [1, 2, 3, 4, 5, 6]);
+  assert.equal(audit.duplicate_groups, 1);
+  assert.equal(audit.sequence_restarts, 1);
+  assert.equal(mappings.at(-1).chapter_segment, 2);
+  assert.equal(chapterMapping.chapterDisplayLabel(mappings.at(-1)), "后段第1章");
+  assert.equal(chapterMapping.chapterDisplayLabel(mappings[2]), "第2章·下");
+});
+
+test("backfills chapter metadata idempotently and enriches L2 facts with the mapped chapter", async () => {
+  const bookId = "chapter-mapping-test";
+  await db.ensureBook(bookId, "章节映射测试");
+  const content = JSON.stringify({ content: "第二百三十章 上 降服\n\n正文" });
+  await db.saveEncryptedChapter({ bookId, chapterIndex: 234, content });
+  await db.backfillChapterMappings(bookId);
+  const first = db.getChapterMetadata(bookId, 234);
+  const beforeHmac = first.content_hmac;
+  await db.backfillChapterMappings(bookId);
+  const second = db.getChapterMetadata(bookId, 234);
+  assert.equal(second.chapter_index, 234);
+  assert.equal(second.source_chapter_index, 234);
+  assert.equal(second.chapter_number, 230);
+  assert.equal(second.chapter_display, "第230章·上");
+  assert.equal(second.chapter_kind, "split");
+  assert.equal(second.content_hmac, beforeHmac);
+  await db.saveL2ChapterFacts({
+    bookId,
+    indexGroupKey: "mapping-index",
+    chapterIndex: 234,
+    status: "completed",
+    sourceHmac: beforeHmac,
+    model: "test",
+    promptHash: "test",
+    schemaVersion: "test",
+    facts: [{ category: "item", entity: "测试物件", fact: "事实" }]
+  });
+  const facts = await db.listL2Facts({
+    bookId,
+    indexGroupKeys: ["mapping-index"],
+    startChapter: 234,
+    endChapter: 234,
+    limit: 10
+  });
+  assert.equal(facts[0].source_chapter_index, 234);
+  assert.equal(facts[0].chapter_number, 230);
+  assert.equal(facts[0].chapter_display, "第230章·上");
 });
 
 test("encrypts chapter content and stores only metadata in plain SQLite rows", async () => {
@@ -1430,7 +1499,31 @@ test("historical rescan helpers reject negative facts and generic subject aliase
   }), false);
   assert.equal(workflows.isHistoricalRescanSubjectName("飞剑"), false);
   assert.equal(workflows.isHistoricalRescanSubjectName("白衣女子"), false);
+  assert.equal(workflows.isHistoricalRescanSubjectName("妇人"), false);
+  assert.equal(workflows.isHistoricalRescanSubjectName("美妇人"), false);
+  assert.equal(workflows.isHistoricalRescanSubjectName("那婆娘"), false);
+  assert.equal(workflows.isHistoricalRescanSubjectName("许夫人"), false);
+  assert.equal(workflows.isHistoricalRescanSubjectName("上五境精魅"), false);
   assert.equal(workflows.isHistoricalRescanSubjectName("四脚蛇"), true);
+});
+
+test("historical subject inheritance does not trust generic aliases", () => {
+  const admission = workflows.admitL2FactsForIndexGroup([{
+    category: "magical_creature",
+    entity: "妇人",
+    aliases: [],
+    related_entities: [],
+    fact_type: "event_record",
+    fact: "妇人在本章取走一件宝甲。",
+    evidence: ["妇人取走宝甲"],
+    scope_eligible: false,
+    scope_basis: ""
+  }], { category_scope: ["magical_creature"] }, [{
+    canonical_name: "酡颜夫人",
+    subject_key: "酡颜夫人",
+    aliases: ["妇人"]
+  }]);
+  assert.equal(admission.facts.length, 0);
 });
 
 test("extracts an embedded named creature as an independent candidate subject", () => {
@@ -3931,6 +4024,82 @@ test("L2 query falls back to local facts when OpenAI summary model is unavailabl
     assert.equal(responseCalls >= 3, true);
     const fallbackTrace = result.sourceTrace.find((trace) => trace.fallback_reason === "summary_model_unavailable");
     assert.ok(fallbackTrace, "fallback trace should expose OpenAI model unavailable reason");
+  } finally {
+    appConfig.config.indexing.analysisProvider = previousProvider;
+    global.fetch = previousFetch;
+  }
+});
+
+test("L2 query falls back locally after OpenAI HTTP 504 retries", async () => {
+  const bookId = "book-l2-query-openai-504-fallback";
+  db.createBookIndexGroup(bookId, {
+    group_key: "item-special",
+    name: "物件专项",
+    l2_index_prompt: "物件专项事实"
+  });
+  await db.saveEncryptedChapter({
+    bookId,
+    chapterIndex: 1,
+    title: "第1章",
+    content: "第1章原文不应被 L2 提问读取"
+  });
+  const chapter = db.getChapterMetadata(bookId, 1);
+  await db.saveL2ChapterFacts({
+    bookId,
+    indexGroupKey: "item-special",
+    chapterIndex: 1,
+    status: "completed",
+    sourceHmac: chapter.content_hmac,
+    model: "gpt-5.5",
+    promptHash: "l2-v1-typed-facts",
+    schemaVersion: "l2-facts-v1",
+    facts: [{
+      category: "item",
+      entity: "陈平安的鲜红法袍",
+      aliases: ["鲜红法袍"],
+      tags: ["道具", "法袍"],
+      related_entities: ["陈平安"],
+      fact_type: "ownership",
+      fact: "陈平安持有并穿着鲜红法袍。",
+      evidence: ["第1章证据：陈平安穿着鲜红法袍。"],
+      importance: 0.95,
+      confidence: 0.95
+    }]
+  });
+
+  const previousProvider = appConfig.config.indexing.analysisProvider;
+  const previousFetch = global.fetch;
+  let summaryCalls = 0;
+  global.fetch = async (url) => {
+    if (String(url).includes("/models")) {
+      return { ok: true, status: 200, json: async () => ({ data: [] }) };
+    }
+    summaryCalls += 1;
+    return {
+      ok: false,
+      status: 504,
+      json: async () => ({ error: { message: "upstream gateway timeout" } })
+    };
+  };
+
+  try {
+    appConfig.config.indexing.analysisProvider = "dify";
+    const analysis = workflows.startAnalysisTask({
+      analysis_mode: "l2_query",
+      book_id: bookId,
+      start_chapter: 1,
+      end_chapter: 1,
+      index_group_keys: ["item-special"],
+      query: "帮我总结陈平安的鲜红法袍，包含持有者"
+    });
+    await waitForTask(analysis);
+    const result = await workflows.publicAnalysisRunWithResult(analysis.id);
+    assert.equal(result.status, "completed");
+    assert.equal(result.source_stats.l2_query_summary_provider, "openai");
+    assert.equal(result.finalResult.includes("陈平安持有并穿着鲜红法袍"), true);
+    assert.ok(summaryCalls >= 3, "OpenAI 504 should exhaust the summary-stage retries");
+    const fallbackTrace = result.sourceTrace.find((trace) => trace.fallback_reason === "summary_upstream_5xx");
+    assert.ok(fallbackTrace, "fallback trace should expose the upstream 5xx reason");
   } finally {
     appConfig.config.indexing.analysisProvider = previousProvider;
     global.fetch = previousFetch;

@@ -26,7 +26,7 @@ export function normalizePrompt(prompt) {
 
   return {
     name: prompt?.name || "默认小说理解模板",
-    model: prompt?.model || "gpt-5.5",
+    model: prompt?.model || "gpt-5.4",
     reasoning_effort: prompt?.reasoning_effort || "medium",
     chapter_prompt: prompt?.chapter_prompt || "",
     summary_prompt: prompt?.summary_prompt || "",

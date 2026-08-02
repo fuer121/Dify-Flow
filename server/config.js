@@ -37,7 +37,7 @@ export const config = {
   openai: {
     base: normalizeBase(process.env.OPENAI_API_BASE || "https://api.openai.com/v1"),
     apiKey: process.env.OPENAI_API_KEY || "",
-    model: process.env.OPENAI_MODEL || "gpt-5.5",
+    model: process.env.OPENAI_MODEL || "gpt-5.4",
     retentionMode: String(process.env.OPENAI_RETENTION_MODE || "").toLowerCase(),
     chapterConcurrency: clampInteger(process.env.OPENAI_CHAPTER_CONCURRENCY, 1, 5, 1),
     proxyUrl: process.env.OPENAI_PROXY_URL || "",

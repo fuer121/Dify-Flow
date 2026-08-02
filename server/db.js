@@ -11,6 +11,12 @@ import {
   parseSchemaOrThrow,
   schemaFromFields
 } from "./schema.js";
+import {
+  buildChapterAudit,
+  buildChapterMappings,
+  chapterDisplayLabel,
+  parseChapterMapping
+} from "./chapterMapping.js";
 
 export const DEFAULT_L1_INDEX_PROMPT = [
   "请为当前小说章节建立轻量 L1 章节路由/信号索引。",
@@ -32,6 +38,10 @@ export const BASE_INDEX_GROUP_KEY = "base";
 
 const dbPath = path.join(config.dataDir, "novel-chapters.sqlite");
 const db = new DatabaseSync(dbPath);
+
+function qualifyL2WhereClause(clause) {
+  return String(clause || "").replace(/\b(book_id|chapter_index|status|index_group_key|category|entity|aliases|related_entities|tags|fact_type)\b/g, "l2.$1");
+}
 
 db.exec(`
   PRAGMA journal_mode = WAL;
@@ -421,19 +431,84 @@ export function updateBookImportStatus(bookId, status) {
 
 export function listChapterMetadata(bookId) {
   return db.prepare(`
-    SELECT book_id, chapter_index, title, content_length, content_hmac, fetch_status, fetched_at, updated_at
+    SELECT book_id, chapter_index,
+      COALESCE(NULLIF(chapter_title, ''), title) AS title,
+      chapter_title, chapter_number, chapter_kind, chapter_segment, chapter_part,
+      content_length, content_hmac, fetch_status, fetched_at, updated_at
+    FROM chapters
+    WHERE book_id = ?
+    ORDER BY chapter_index ASC
+  `).all(normalizeBookId(bookId)).map(publicChapterMetadata);
+}
+
+export function getChapterMetadata(bookId, chapterIndex) {
+  const row = db.prepare(`
+    SELECT book_id, chapter_index,
+      COALESCE(NULLIF(chapter_title, ''), title) AS title,
+      chapter_title, chapter_number, chapter_kind, chapter_segment, chapter_part,
+      content_length, content_hmac, fetch_status, fetched_at, updated_at
+    FROM chapters
+    WHERE book_id = ? AND chapter_index = ?
+  `).get(normalizeBookId(bookId), normalizeChapterIndex(chapterIndex));
+  return publicChapterMetadata(row);
+}
+
+export async function auditChapterMappings(bookId) {
+  const rows = db.prepare(`
+    SELECT book_id, chapter_index, ciphertext, iv, tag
     FROM chapters
     WHERE book_id = ?
     ORDER BY chapter_index ASC
   `).all(normalizeBookId(bookId));
+  const mappings = [];
+  for (const row of rows) {
+    const content = await decryptText(row, chapterAad(row.book_id, row.chapter_index));
+    mappings.push({ book_id: row.book_id, chapter_index: row.chapter_index, content });
+  }
+  return buildChapterAudit(buildChapterMappings(mappings));
 }
 
-export function getChapterMetadata(bookId, chapterIndex) {
-  return db.prepare(`
-    SELECT book_id, chapter_index, title, content_length, content_hmac, fetch_status, fetched_at, updated_at
+export async function backfillChapterMappings(bookId) {
+  const id = normalizeBookId(bookId);
+  const rows = db.prepare(`
+    SELECT book_id, chapter_index, ciphertext, iv, tag
     FROM chapters
-    WHERE book_id = ? AND chapter_index = ?
-  `).get(normalizeBookId(bookId), normalizeChapterIndex(chapterIndex));
+    WHERE book_id = ?
+    ORDER BY chapter_index ASC
+  `).all(id);
+  const mappings = [];
+  for (const row of rows) {
+    const content = await decryptText(row, chapterAad(row.book_id, row.chapter_index));
+    mappings.push({ book_id: row.book_id, chapter_index: row.chapter_index, content });
+  }
+  const parsed = buildChapterMappings(mappings);
+  db.exec("BEGIN");
+  try {
+    const update = db.prepare(`
+      UPDATE chapters
+      SET chapter_title = ?, chapter_number = ?, chapter_kind = ?,
+        chapter_segment = ?, chapter_part = ?, updated_at = ?
+      WHERE book_id = ? AND chapter_index = ?
+    `);
+    const now = nowIso();
+    for (const mapping of parsed) {
+      update.run(
+        mapping.chapter_title || "",
+        mapping.chapter_number,
+        mapping.chapter_kind,
+        mapping.chapter_segment,
+        mapping.chapter_part || "",
+        now,
+        id,
+        mapping.chapter_index
+      );
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+  return { book_id: id, updated: parsed.length, audit: buildChapterAudit(parsed) };
 }
 
 export function getExistingChapterIndexes(bookId, startChapter, endChapter) {
@@ -449,6 +524,7 @@ export async function saveEncryptedChapter({ bookId, chapterIndex, title = "", c
   const normalizedBookId = normalizeBookId(bookId);
   const normalizedIndex = normalizeChapterIndex(chapterIndex);
   const text = String(content || "");
+  const mapping = parseChapterMapping(text);
   const aad = chapterAad(normalizedBookId, normalizedIndex);
   const encrypted = await encryptText(text, aad);
   const contentHmac = await hmacText(text);
@@ -457,12 +533,18 @@ export async function saveEncryptedChapter({ bookId, chapterIndex, title = "", c
   ensureBook(normalizedBookId);
   db.prepare(`
     INSERT INTO chapters (
-      book_id, chapter_index, title, content_length, content_hmac,
+      book_id, chapter_index, title, chapter_title, chapter_number, chapter_kind,
+      chapter_segment, chapter_part, content_length, content_hmac,
       ciphertext, iv, tag, algorithm, fetch_status, fetched_at, updated_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(book_id, chapter_index) DO UPDATE SET
       title = excluded.title,
+      chapter_title = CASE WHEN excluded.chapter_title != '' THEN excluded.chapter_title ELSE chapters.chapter_title END,
+      chapter_number = COALESCE(excluded.chapter_number, chapters.chapter_number),
+      chapter_kind = CASE WHEN excluded.chapter_kind != '' THEN excluded.chapter_kind ELSE chapters.chapter_kind END,
+      chapter_segment = CASE WHEN excluded.chapter_number IS NOT NULL THEN excluded.chapter_segment ELSE chapters.chapter_segment END,
+      chapter_part = CASE WHEN excluded.chapter_part != '' THEN excluded.chapter_part ELSE chapters.chapter_part END,
       content_length = excluded.content_length,
       content_hmac = excluded.content_hmac,
       ciphertext = excluded.ciphertext,
@@ -476,6 +558,11 @@ export async function saveEncryptedChapter({ bookId, chapterIndex, title = "", c
     normalizedBookId,
     normalizedIndex,
     String(title || ""),
+    mapping.chapter_title || String(title || ""),
+    mapping.chapter_number,
+    mapping.chapter_kind,
+    mapping.chapter_segment || 1,
+    mapping.chapter_part || "",
     text.length,
     contentHmac,
     encrypted.ciphertext,
@@ -1039,9 +1126,11 @@ export function saveL1ChapterIndex({ bookId, chapterIndex, status, sourceHmac, m
 
 export function getL1ChapterIndex(bookId, chapterIndex) {
   const row = db.prepare(`
-    SELECT *
-    FROM l1_chapter_indexes
-    WHERE book_id = ? AND chapter_index = ?
+    SELECT l1.*, c.title AS chapter_source_title, c.chapter_title, c.chapter_number,
+      c.chapter_kind, c.chapter_segment, c.chapter_part
+    FROM l1_chapter_indexes l1
+    LEFT JOIN chapters c ON c.book_id = l1.book_id AND c.chapter_index = l1.chapter_index
+    WHERE l1.book_id = ? AND l1.chapter_index = ?
   `).get(normalizeBookId(bookId), normalizeChapterIndex(chapterIndex));
   return publicL1ChapterIndex(row);
 }
@@ -1049,9 +1138,11 @@ export function getL1ChapterIndex(bookId, chapterIndex) {
 export function listL1ChapterIndexes(bookId, startChapter, endChapter) {
   const range = normalizeRange(startChapter, endChapter);
   return db.prepare(`
-    SELECT *
-    FROM l1_chapter_indexes
-    WHERE book_id = ? AND chapter_index BETWEEN ? AND ?
+    SELECT l1.*, c.title AS chapter_source_title, c.chapter_title, c.chapter_number,
+      c.chapter_kind, c.chapter_segment, c.chapter_part
+    FROM l1_chapter_indexes l1
+    LEFT JOIN chapters c ON c.book_id = l1.book_id AND c.chapter_index = l1.chapter_index
+    WHERE l1.book_id = ? AND l1.chapter_index BETWEEN ? AND ?
     ORDER BY chapter_index ASC
   `).all(normalizeBookId(bookId), range.startChapter, range.endChapter).map(publicL1ChapterIndex);
 }
@@ -1546,10 +1637,12 @@ export async function listL2Facts({ bookId, indexGroupKeys = [BASE_INDEX_GROUP_K
   }
   params.push(Math.max(1, Math.min(2000, Number.parseInt(limit, 10) || 500)));
   const rows = db.prepare(`
-    SELECT *
-    FROM l2_facts
-    WHERE ${where.join(" AND ")}
-    ORDER BY importance DESC, confidence DESC, chapter_index ASC
+    SELECT l2.*, c.title AS chapter_source_title, c.chapter_title AS mapped_chapter_title,
+      c.chapter_number, c.chapter_kind, c.chapter_segment, c.chapter_part
+    FROM l2_facts l2
+    LEFT JOIN chapters c ON c.book_id = l2.book_id AND c.chapter_index = l2.chapter_index
+    WHERE ${where.map(qualifyL2WhereClause).join(" AND ")}
+    ORDER BY l2.importance DESC, l2.confidence DESC, l2.chapter_index ASC
     LIMIT ?
   `).all(...params);
 
@@ -1593,12 +1686,16 @@ export function listL2FactMetadata({ bookId, indexGroupKeys = [BASE_INDEX_GROUP_
   }
   params.push(Math.max(1, Math.min(2000, Number.parseInt(limit, 10) || 500)));
   return db.prepare(`
-    SELECT id, book_id, index_group_key, chapter_index, status, source_hmac, model, prompt_hash, schema_version,
-      category, entity, aliases, tags, related_entities, fact_type, importance, confidence,
-      review_source, created_at, updated_at
-    FROM l2_facts
-    WHERE ${where.join(" AND ")}
-    ORDER BY importance DESC, confidence DESC, chapter_index ASC
+    SELECT l2.id, l2.book_id, l2.index_group_key, l2.chapter_index, l2.status, l2.source_hmac,
+      l2.model, l2.prompt_hash, l2.schema_version, l2.category, l2.entity, l2.aliases,
+      l2.tags, l2.related_entities, l2.fact_type, l2.importance, l2.confidence,
+      l2.review_source, l2.created_at, l2.updated_at,
+      c.title AS chapter_source_title, c.chapter_title AS mapped_chapter_title,
+      c.chapter_number, c.chapter_kind, c.chapter_segment, c.chapter_part
+    FROM l2_facts l2
+    LEFT JOIN chapters c ON c.book_id = l2.book_id AND c.chapter_index = l2.chapter_index
+    WHERE ${where.map(qualifyL2WhereClause).join(" AND ")}
+    ORDER BY l2.importance DESC, l2.confidence DESC, l2.chapter_index ASC
     LIMIT ?
   `).all(...params).map(publicL2Fact);
 }
@@ -1939,7 +2036,7 @@ export function normalizePromptSettings(settings = {}) {
     : parseSchemaOrThrow(settings.output_schema || defaultOutputSchema());
   return {
     name: String(settings.name || "默认小说理解模板").trim() || "默认小说理解模板",
-    model: String(settings.model || config.openai.model || "gpt-5.5").trim(),
+    model: String(settings.model || config.openai.model || "gpt-5.4").trim(),
     reasoning_effort: normalizeReasoningEffort(settings.reasoning_effort || "medium"),
     chapter_prompt: String(settings.chapter_prompt || defaultChapterPrompt()).trim(),
     summary_prompt: String(settings.summary_prompt || defaultSummaryPrompt()).trim(),
@@ -1970,6 +2067,11 @@ function isDefaultL2IndexPrompt(value) {
 
 function migrateSchema() {
   ensureColumn("books", "book_name", "book_name TEXT NOT NULL DEFAULT ''");
+  ensureColumn("chapters", "chapter_number", "chapter_number INTEGER");
+  ensureColumn("chapters", "chapter_title", "chapter_title TEXT NOT NULL DEFAULT ''");
+  ensureColumn("chapters", "chapter_kind", "chapter_kind TEXT NOT NULL DEFAULT ''");
+  ensureColumn("chapters", "chapter_segment", "chapter_segment INTEGER NOT NULL DEFAULT 1");
+  ensureColumn("chapters", "chapter_part", "chapter_part TEXT NOT NULL DEFAULT ''");
   ensureColumn("prompt_groups", "book_id", "book_id TEXT NOT NULL DEFAULT ''");
   ensureColumn("prompt_groups", "index_group_keys", "index_group_keys TEXT NOT NULL DEFAULT '[]'");
   ensureColumn("prompt_settings", "schema_mode", "schema_mode TEXT NOT NULL DEFAULT 'fields'");
@@ -2214,11 +2316,27 @@ function normalizeAnalysisName(name, bookId, startChapter, endChapter) {
 function publicL1ChapterIndex(row) {
   if (!row) return null;
   const rest = { ...row };
+  const chapter = {
+    chapter_index: row.chapter_index,
+    chapter_number: Number.isInteger(row.chapter_number) ? row.chapter_number : null,
+    chapter_title: row.chapter_title || row.chapter_source_title || "",
+    chapter_kind: row.chapter_kind || "",
+    chapter_segment: Number(row.chapter_segment || 1),
+    chapter_part: row.chapter_part || ""
+  };
+  delete rest.chapter_source_title;
   delete rest.route_summary;
   delete rest.confidence;
   delete rest.has_major_signal;
   return {
     ...rest,
+    source_chapter_index: row.chapter_index,
+    chapter_number: chapter.chapter_number,
+    chapter_title: chapter.chapter_title,
+    chapter_kind: chapter.chapter_kind,
+    chapter_segment: chapter.chapter_segment,
+    chapter_part: chapter.chapter_part,
+    chapter_display: chapterDisplayLabel(chapter),
     keywords: parseJsonArray(row.keywords),
     entities: parseJsonArray(row.entities),
     key_events: parseJsonArray(row.key_events),
@@ -2229,6 +2347,28 @@ function publicL1ChapterIndex(row) {
     route_keywords: parseJsonArray(row.route_keywords),
     signals: parseJsonArray(row.signals),
     category_scores: parseJsonObject(row.category_scores)
+  };
+}
+
+function publicChapterMetadata(row) {
+  if (!row) return null;
+  const mapping = {
+    chapter_index: row.chapter_index,
+    chapter_number: Number.isInteger(row.chapter_number) ? row.chapter_number : null,
+    chapter_title: row.chapter_title || row.title || "",
+    chapter_kind: row.chapter_kind || "",
+    chapter_segment: Number(row.chapter_segment || 1),
+    chapter_part: row.chapter_part || ""
+  };
+  return {
+    ...row,
+    source_chapter_index: row.chapter_index,
+    chapter_number: mapping.chapter_number,
+    chapter_title: mapping.chapter_title,
+    chapter_kind: mapping.chapter_kind,
+    chapter_segment: mapping.chapter_segment,
+    chapter_part: mapping.chapter_part,
+    chapter_display: chapterDisplayLabel(mapping)
   };
 }
 
@@ -2257,11 +2397,26 @@ function publicL2ChapterStatus(row) {
 
 function publicL2Fact(row) {
   if (!row) return null;
+  const chapter = {
+    chapter_index: row.chapter_index,
+    chapter_number: Number.isInteger(row.chapter_number) ? row.chapter_number : null,
+    chapter_title: row.mapped_chapter_title || row.chapter_source_title || "",
+    chapter_kind: row.chapter_kind || "",
+    chapter_segment: Number(row.chapter_segment || 1),
+    chapter_part: row.chapter_part || ""
+  };
   return {
     id: row.id,
     book_id: row.book_id,
     index_group_key: normalizeIndexGroupKey(row.index_group_key),
     chapter_index: row.chapter_index,
+    source_chapter_index: row.chapter_index,
+    chapter_number: chapter.chapter_number,
+    chapter_title: chapter.chapter_title,
+    chapter_kind: chapter.chapter_kind,
+    chapter_segment: chapter.chapter_segment,
+    chapter_part: chapter.chapter_part,
+    chapter_display: chapterDisplayLabel(chapter),
     status: row.status,
     source_hmac: row.source_hmac,
     model: row.model,
